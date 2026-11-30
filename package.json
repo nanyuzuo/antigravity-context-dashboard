@@ -1,6 +1,6 @@
 {
   "name": "antigravity-context-dashboard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local read-only sidebar MCP App dashboard for Google Antigravity token usage, context size, prompt cache hit rate, and latency analytics.",
   "license": "MIT",
   "type": "module",

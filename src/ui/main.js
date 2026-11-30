@@ -6,7 +6,7 @@ import {
 
 const state = {
   data: null,
-  tab: "session", // "session" | "history"
+  tab: "session", // "session" | "windows" | "history"
   selectedSessionId: "",
   range: "recent",
   contextCap: 0, // 0 = auto from model hint
@@ -19,7 +19,7 @@ let refreshTimer = null;
 let inFlight = false;
 let receivedInitialResult = false;
 
-const app = new App({ name: "context-dashboard", version: "1.0.0" }, {});
+const app = new App({ name: "context-dashboard", version: "1.1.0" }, {});
 
 function esc(str) {
   return String(str ?? "")
@@ -67,6 +67,34 @@ function fmtShortClock(iso) {
   if (!Number.isFinite(ms)) return "";
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function fmtClockHM(iso) {
+  const ms = Date.parse(iso || "");
+  if (!Number.isFinite(ms)) return "--:--";
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function fmtCountdownFromIso(iso, fallbackSec = 0) {
+  const ms = Date.parse(iso || "");
+  const sec = Number.isFinite(ms)
+    ? Math.max(0, Math.round((ms - Date.now()) / 1000))
+    : Math.max(0, Math.round(Number(fallbackSec) || 0));
+  if (sec <= 0) return "即将滑出";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function familyColor(family) {
+  if (family === "Gemini") return "var(--accent-info)";
+  if (family === "Claude") return "var(--accent-warning)";
+  if (family === "GPT") return "var(--accent-success)";
+  return "var(--accent-purple)";
 }
 
 function getEffectiveCap(session) {
@@ -334,6 +362,26 @@ function renderSessionTab(data) {
     .join("");
 
   const capOptions = [200_000, 500_000, 1_000_000];
+  const w5 = data.usageWindows?.window5h;
+  const w7 = data.usageWindows?.window7d;
+  const stripHtml =
+    w5 && w7
+      ? `
+    <button class="window-strip" id="jump-windows-btn" type="button" title="点击查看 5 小时滑动窗口与 7 天分模型明细">
+      <div class="window-strip-left">
+        <span class="badge info">5h 窗口 ${fmtTok(w5.totalTokens)}</span>
+        <span class="window-strip-meta">${
+          w5.nextRollOffAt
+            ? `最早回落 ${fmtCountdownFromIso(w5.nextRollOffAt, w5.nextRollOffInSec)} (${fmtClockHM(w5.nextRollOffAt)})`
+            : "5h 窗口空闲"
+        }</span>
+        <span class="window-strip-sep">·</span>
+        <span class="window-strip-meta">7 天 ${fmtTok(w7.totalTokens)}</span>
+      </div>
+      <span class="window-strip-link">分模型详情 →</span>
+    </button>
+  `
+      : "";
 
   return `
     <div class="session-bar">
@@ -343,6 +391,8 @@ function renderSessionTab(data) {
       <span class="badge info">${esc(s.model)}</span>
       <span class="badge">${esc(s.surface)} · ${fmtRelTime(s.updatedAt)}</span>
     </div>
+
+    ${stripHtml}
 
     <div class="card">
       <div class="card-header">
@@ -463,6 +513,329 @@ function renderSessionTab(data) {
           </tbody>
         </table>
       </div>
+    </div>
+  `;
+}
+
+function render5hTimelineChart(timeline) {
+  if (!timeline || timeline.length === 0) {
+    return `<div class="empty-state">暂无 5 小时窗口数据</div>`;
+  }
+  const W = 360;
+  const H = 122;
+  const padL = 36;
+  const padR = 8;
+  const padT = 10;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const maxTotal = Math.max(10_000, ...timeline.map((b) => b.totalTokens || 0));
+  const firstActiveIdx = timeline.findIndex((b) => (b.totalTokens || 0) > 0);
+  const step = plotW / timeline.length;
+  const barW = Math.max(4, step - 3);
+
+  const gridLines = [0, 0.5, 1]
+    .map((ratio) => {
+      const y = padT + plotH * (1 - ratio);
+      const val = maxTotal * ratio;
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border-secondary)" stroke-dasharray="2 2" />
+        <text x="${padL - 4}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="var(--text-tertiary)" font-size="9">${fmtTok(val)}</text>
+      `;
+    })
+    .join("");
+
+  const bars = timeline
+    .map((b, idx) => {
+      const cx = padL + idx * step + (step - barW) / 2;
+      const hCache = ((b.cacheRead || 0) / maxTotal) * plotH;
+      const hIn = ((b.uncachedIn || 0) / maxTotal) * plotH;
+      const hOut = ((b.output || 0) / maxTotal) * plotH;
+
+      const yCache = padT + plotH - hCache;
+      const yIn = yCache - hIn;
+      const yOut = yIn - hOut;
+      const totalH = hCache + hIn + hOut;
+      const isEarliest = idx === firstActiveIdx;
+
+      return `
+        <g>
+          ${totalH === 0 ? `<rect x="${cx.toFixed(1)}" y="${(padT + plotH - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="var(--bg-tertiary)" />` : ""}
+          ${hCache > 0 ? `<rect x="${cx.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hCache).toFixed(1)}" rx="1.5" fill="var(--accent-info)" opacity="0.85" />` : ""}
+          ${hIn > 0 ? `<rect x="${cx.toFixed(1)}" y="${yIn.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hIn).toFixed(1)}" rx="1.5" fill="var(--accent-warning)" opacity="0.92" />` : ""}
+          ${hOut > 0 ? `<rect x="${cx.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hOut).toFixed(1)}" rx="1.5" fill="var(--accent-purple)" opacity="0.92" />` : ""}
+          ${isEarliest ? `<circle cx="${(cx + barW / 2).toFixed(1)}" cy="${Math.max(5, yOut - 4).toFixed(1)}" r="2.8" fill="var(--accent-success)" />` : ""}
+          <rect class="win5h-hit" data-idx="${idx}" x="${(padL + idx * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent" style="cursor:crosshair" />
+        </g>
+      `;
+    })
+    .join("");
+
+  const xTicks = [
+    { idx: 0, text: "-5h" },
+    { idx: 8, text: "-3h" },
+    { idx: 16, text: "-1h" },
+    { idx: 19, text: "现在" },
+  ]
+    .map((tick) => {
+      const x = padL + tick.idx * step + step / 2;
+      const anchor = tick.idx === 0 ? "start" : tick.idx === 19 ? "end" : "middle";
+      return `<text x="${x.toFixed(1)}" y="${H - 5}" text-anchor="${anchor}" fill="var(--text-tertiary)" font-size="9">${tick.text}</text>`;
+    })
+    .join("");
+
+  return `
+    <div class="chart-wrap" id="win5h-chart-wrap">
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${gridLines}
+        ${bars}
+        ${xTicks}
+      </svg>
+      <div class="tooltip" id="win5h-tooltip"></div>
+    </div>
+  `;
+}
+
+function render7dDailyChart(daily) {
+  if (!daily || daily.length === 0) {
+    return `<div class="empty-state">暂无 7 天数据</div>`;
+  }
+  const W = 360;
+  const H = 128;
+  const padL = 36;
+  const padR = 8;
+  const padT = 10;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const maxTotal = Math.max(10_000, ...daily.map((d) => d.totalTokens || 0));
+  const step = plotW / daily.length;
+  const barW = Math.min(28, Math.max(12, step - 12));
+  const families = ["Gemini", "Claude", "GPT", "Other"];
+
+  const gridLines = [0, 0.5, 1]
+    .map((ratio) => {
+      const y = padT + plotH * (1 - ratio);
+      const val = maxTotal * ratio;
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border-secondary)" stroke-dasharray="2 2" />
+        <text x="${padL - 4}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="var(--text-tertiary)" font-size="9">${fmtTok(val)}</text>
+      `;
+    })
+    .join("");
+
+  const bars = daily
+    .map((d, idx) => {
+      const cx = padL + idx * step + (step - barW) / 2;
+      let curY = padT + plotH;
+      const segs = [];
+      for (const fam of families) {
+        const val = d.byFamily?.[fam] || 0;
+        if (val <= 0) continue;
+        const h = Math.max(1.5, (val / maxTotal) * plotH);
+        curY -= h;
+        segs.push(
+          `<rect x="${cx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1.5" fill="${familyColor(fam)}" opacity="0.88" />`,
+        );
+      }
+      if (segs.length === 0) {
+        segs.push(
+          `<rect x="${cx.toFixed(1)}" y="${(padT + plotH - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="var(--bg-tertiary)" />`,
+        );
+      }
+      const labelX = padL + idx * step + step / 2;
+      const isToday = idx === daily.length - 1;
+      return `
+        <g>
+          ${segs.join("")}
+          <text x="${labelX.toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="${isToday ? "var(--text-primary)" : "var(--text-tertiary)"}" font-weight="${isToday ? "600" : "400"}" font-size="9">${isToday ? "今天" : esc(d.label)}</text>
+          <rect class="win7d-hit" data-idx="${idx}" x="${(padL + idx * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent" style="cursor:crosshair" />
+        </g>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="chart-wrap" id="win7d-chart-wrap">
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${gridLines}
+        ${bars}
+      </svg>
+      <div class="tooltip" id="win7d-tooltip"></div>
+    </div>
+  `;
+}
+
+function renderWindowsTab(data) {
+  const uw = data.usageWindows;
+  if (!uw) {
+    return `<div class="card empty-state">暂无周期用量数据，请点击右上角刷新。</div>`;
+  }
+  const w5 = uw.window5h;
+  const w7 = uw.window7d;
+
+  const model5hRows = (w5.models || [])
+    .map((m) => {
+      const rollText = m.nextRollOffAt
+        ? `回落 ${fmtCountdownFromIso(m.nextRollOffAt, m.nextRollOffInSec)} (${fmtClockHM(m.nextRollOffAt)})`
+        : "—";
+      return `
+        <div class="model-item">
+          <div class="model-item-top">
+            <div class="model-name-wrap">
+              <span class="dot" style="background:${familyColor(m.family)}"></span>
+              <span class="model-name" title="${esc(m.model)}">${esc(m.model)}</span>
+              <span class="badge">${esc(m.family)}</span>
+            </div>
+            <div class="model-right">
+              <strong>${fmtTok(m.totalTokens)}</strong>
+              <span class="model-share">${m.sharePct.toFixed(1)}%</span>
+            </div>
+          </div>
+          <div class="model-bar-track">
+            <div class="model-bar-fill" style="width:${Math.max(2, m.sharePct).toFixed(1)}%;background:${familyColor(m.family)}"></div>
+          </div>
+          <div class="model-item-meta">
+            <span>新输入 ${fmtTok(m.uncachedIn)} · 缓存 ${fmtTok(m.cacheRead)} (${m.cacheHitRate.toFixed(1)}%) · 输出 ${fmtTok(m.output)}</span>
+            <span>${m.turns} 轮 · ${rollText}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const model7dTableRows = (w7.models || [])
+    .map((m) => {
+      return `
+        <tr>
+          <td>
+            <div class="model-cell">
+              <span class="dot" style="background:${familyColor(m.family)}"></span>
+              <span class="model-cell-name" title="${esc(m.model)}">${esc(m.model)}</span>
+            </div>
+          </td>
+          <td class="num">
+            <div class="share-cell">
+              <div class="mini-share-track"><div class="mini-share-fill" style="width:${Math.max(2, m.sharePct).toFixed(1)}%;background:${familyColor(m.family)}"></div></div>
+              <span>${m.sharePct.toFixed(1)}%</span>
+            </div>
+          </td>
+          <td class="num"><strong>${fmtTok(m.totalTokens)}</strong></td>
+          <td class="num">${fmtTok(m.uncachedIn)}</td>
+          <td class="num">${fmtTok(m.cacheRead)}</td>
+          <td class="num">${fmtTok(m.output)}</td>
+          <td class="num">${m.cacheHitRate.toFixed(1)}%</td>
+          <td class="num">${m.turns}</td>
+          <td class="num">${fmtRelTime(m.lastUsedAt)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  const rollOffBadge = w5.nextRollOffAt
+    ? `<span class="badge success">最早记录 ${fmtCountdownFromIso(w5.nextRollOffAt, w5.nextRollOffInSec)} 后滑出（${fmtClockHM(w5.nextRollOffAt)}）</span>`
+    : `<span class="badge">当前 5h 窗口空闲</span>`;
+
+  return `
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">5 小时滑动窗口用量</div>
+        ${rollOffBadge}
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">5h 累计 Token</div>
+          <div class="kpi-val">${fmtTok(w5.totalTokens)}</div>
+          <div class="kpi-sub">${w5.sessionsCount} 个会话 · ${w5.turns} 轮推理</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">新输入 / 输出</div>
+          <div class="kpi-val">${fmtTok(w5.uncachedIn + w5.output)}</div>
+          <div class="kpi-sub">新输入 ${fmtTok(w5.uncachedIn)} · 输出 ${fmtTok(w5.output)}</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">缓存读取 / 命中率</div>
+          <div class="kpi-val">${w5.weightedCacheHitRate.toFixed(1)}%</div>
+          <div class="kpi-sub">缓存读取 ${fmtTok(w5.cacheRead)}</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">最早记录滑出倒计时</div>
+          <div class="kpi-val">${w5.nextRollOffAt ? fmtCountdownFromIso(w5.nextRollOffAt, w5.nextRollOffInSec) : "--"}</div>
+          <div class="kpi-sub">${
+            w5.nextRollOffAt
+              ? `预计 ${fmtClockHM(w5.nextRollOffAt)} 释放首格 ${fmtTok(w5.nextRollOffBucketTokens)}`
+              : "近 5 小时无推理记录"
+          }</div>
+        </div>
+      </div>
+
+      <div class="subsection-header">
+        <span class="subsection-title">近 5 小时时间轴（15 分钟/格）</span>
+        <div class="legend">
+          <span><i class="dot" style="background:var(--accent-info)"></i>缓存读取</span>
+          <span><i class="dot" style="background:var(--accent-warning)"></i>新输入</span>
+          <span><i class="dot" style="background:var(--accent-purple)"></i>输出</span>
+          <span><i class="dot" style="background:var(--accent-success)"></i>最早活跃格</span>
+        </div>
+      </div>
+      ${render5hTimelineChart(w5.timeline)}
+
+      <div class="subsection-header" style="margin-top:6px">
+        <span class="subsection-title">5 小时分模型拆分</span>
+        <span class="brand-sub">${(w5.models || []).length} 个活跃模型</span>
+      </div>
+      <div class="model-list">
+        ${model5hRows || `<div class="empty-state" style="padding:18px 8px">最近 5 小时内暂无模型消耗记录</div>`}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">最近 7 天分模型用量</div>
+        <span class="brand-sub">总计 ${fmtTok(w7.totalTokens)} · ${w7.sessionsCount} 会话 · ${w7.turns} 轮 · 缓存率 ${w7.weightedCacheHitRate.toFixed(1)}%</span>
+      </div>
+
+      <div class="subsection-header">
+        <span class="subsection-title">7 天每日趋势（按模型家族）</span>
+        <div class="legend">
+          <span><i class="dot" style="background:var(--accent-info)"></i>Gemini</span>
+          <span><i class="dot" style="background:var(--accent-warning)"></i>Claude</span>
+          <span><i class="dot" style="background:var(--accent-success)"></i>GPT</span>
+          <span><i class="dot" style="background:var(--accent-purple)"></i>Other</span>
+        </div>
+      </div>
+      ${render7dDailyChart(w7.daily)}
+
+      <div class="table-scroll" style="margin-top:8px">
+        <table>
+          <thead>
+            <tr>
+              <th>模型</th>
+              <th class="num">占比</th>
+              <th class="num">总 Token</th>
+              <th class="num">新输入</th>
+              <th class="num">缓存读取</th>
+              <th class="num">输出</th>
+              <th class="num">缓存率</th>
+              <th class="num">轮次</th>
+              <th class="num">最近使用</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${model7dTableRows || `<tr><td colspan="9" class="empty-state">最近 7 天内暂无模型消耗记录</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="info-banner">
+      说明：周期用量基于本机 <code>transcript.jsonl</code> 逐轮精确时间戳聚合，用于掌握实际 Token 消耗分布与 5 小时窗口滑出节奏；服务端账号精确配额请以 Antigravity 设置页或 CLI <code>/usage</code> 为准。
     </div>
   `;
 }
@@ -620,6 +993,65 @@ function bindChartTooltips(turns) {
   }
 }
 
+function bindWindowChartTooltips(usageWindows) {
+  if (!usageWindows) return;
+
+  const w5Timeline = usageWindows.window5h?.timeline || [];
+  const w5Wrap = document.getElementById("win5h-chart-wrap");
+  const w5Tip = document.getElementById("win5h-tooltip");
+  if (w5Wrap && w5Tip && w5Timeline.length > 0) {
+    w5Wrap.querySelectorAll(".win5h-hit").forEach((el) => {
+      el.addEventListener("mousemove", (ev) => {
+        const idx = Number(el.getAttribute("data-idx"));
+        const b = w5Timeline[idx];
+        if (!b) return;
+        const rect = w5Wrap.getBoundingClientRect();
+        const x = Math.min(rect.width - 175, Math.max(4, ev.clientX - rect.left + 10));
+        const y = Math.max(4, ev.clientY - rect.top - 72);
+        w5Tip.style.left = `${x}px`;
+        w5Tip.style.top = `${y}px`;
+        w5Tip.innerHTML = `
+          <div class="tooltip-title">${fmtClockHM(b.startAt)} - ${fmtClockHM(b.endAt)}</div>
+          <div class="tooltip-row"><span>总 Token</span><strong>${fmtTok(b.totalTokens)} (${b.turns} 轮)</strong></div>
+          <div class="tooltip-row"><span>缓存读取</span><strong>${fmtTok(b.cacheRead)}</strong></div>
+          <div class="tooltip-row"><span>新输入 / 输出</span><strong>${fmtTok(b.uncachedIn)} / ${fmtTok(b.output)}</strong></div>
+        `;
+        w5Tip.classList.add("visible");
+      });
+      el.addEventListener("mouseleave", () => w5Tip.classList.remove("visible"));
+    });
+  }
+
+  const w7Daily = usageWindows.window7d?.daily || [];
+  const w7Wrap = document.getElementById("win7d-chart-wrap");
+  const w7Tip = document.getElementById("win7d-tooltip");
+  if (w7Wrap && w7Tip && w7Daily.length > 0) {
+    w7Wrap.querySelectorAll(".win7d-hit").forEach((el) => {
+      el.addEventListener("mousemove", (ev) => {
+        const idx = Number(el.getAttribute("data-idx"));
+        const d = w7Daily[idx];
+        if (!d) return;
+        const rect = w7Wrap.getBoundingClientRect();
+        const x = Math.min(rect.width - 175, Math.max(4, ev.clientX - rect.left + 10));
+        const y = Math.max(4, ev.clientY - rect.top - 76);
+        w7Tip.style.left = `${x}px`;
+        w7Tip.style.top = `${y}px`;
+        const famRows = ["Gemini", "Claude", "GPT", "Other"]
+          .filter((f) => (d.byFamily?.[f] || 0) > 0)
+          .map((f) => `<div class="tooltip-row"><span>${f}</span><strong>${fmtTok(d.byFamily[f])}</strong></div>`)
+          .join("");
+        w7Tip.innerHTML = `
+          <div class="tooltip-title">${esc(d.date)} · ${d.turns} 轮</div>
+          <div class="tooltip-row"><span>当日合计</span><strong>${fmtTok(d.totalTokens)}</strong></div>
+          ${famRows || `<div class="tooltip-row"><span>消耗</span><strong>0</strong></div>`}
+        `;
+        w7Tip.classList.add("visible");
+      });
+      el.addEventListener("mouseleave", () => w7Tip.classList.remove("visible"));
+    });
+  }
+}
+
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
@@ -633,6 +1065,8 @@ function render() {
     bodyHtml = `<div class="card empty-state">正在读取本地会话统计…</div>`;
   } else if (state.tab === "session") {
     bodyHtml = renderSessionTab(state.data);
+  } else if (state.tab === "windows") {
+    bodyHtml = renderWindowsTab(state.data);
   } else {
     bodyHtml = renderHistoryTab(state.data);
   }
@@ -650,6 +1084,7 @@ function render() {
         <div class="controls">
           <div class="tabs">
             <button class="tab-btn ${state.tab === "session" ? "active" : ""}" data-tab="session">当前会话</button>
+            <button class="tab-btn ${state.tab === "windows" ? "active" : ""}" data-tab="windows">周期用量</button>
             <button class="tab-btn ${state.tab === "history" ? "active" : ""}" data-tab="history">历史汇总</button>
           </div>
           <button class="icon-btn ${state.autoRefresh ? "active" : ""}" id="auto-btn" title="每 10 秒自动刷新">${state.autoRefresh ? "● 实时 10s" : "○ 已暂停"}</button>
@@ -714,8 +1149,15 @@ function render() {
     });
   });
 
+  document.getElementById("jump-windows-btn")?.addEventListener("click", () => {
+    state.tab = "windows";
+    render();
+  });
+
   if (state.tab === "session" && state.data?.activeSession?.turns) {
     bindChartTooltips(state.data.activeSession.turns);
+  } else if (state.tab === "windows" && state.data?.usageWindows) {
+    bindWindowChartTooltips(state.data.usageWindows);
   }
 }
 

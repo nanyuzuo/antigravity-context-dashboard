@@ -88,6 +88,257 @@ function estimateContextLimit(model) {
   return 200_000;
 }
 
+function classifyModelFamily(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.includes("gemini")) return "Gemini";
+  if (m.includes("claude")) return "Claude";
+  if (m.includes("gpt") || m.includes("o3") || m.includes("o4") || m.includes("openai")) return "GPT";
+  return "Other";
+}
+
+function formatLocalDayKey(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function buildUsageWindows(sessions, nowMs) {
+  const WINDOW_5H_MS = 5 * 3600 * 1000;
+  const WINDOW_7D_MS = 7 * 24 * 3600 * 1000;
+  const BUCKET_COUNT = 20; // 20 x 15 min = 5 hours
+  const BUCKET_MS = WINDOW_5H_MS / BUCKET_COUNT;
+
+  const start5hMs = nowMs - WINDOW_5H_MS;
+  const start7dMs = nowMs - WINDOW_7D_MS;
+
+  const timeline5h = Array.from({ length: BUCKET_COUNT }, (_, idx) => {
+    const bStart = start5hMs + idx * BUCKET_MS;
+    const bEnd = bStart + BUCKET_MS;
+    return {
+      index: idx,
+      startAt: new Date(bStart).toISOString(),
+      endAt: new Date(bEnd).toISOString(),
+      turns: 0,
+      uncachedIn: 0,
+      cacheRead: 0,
+      output: 0,
+      totalTokens: 0,
+    };
+  });
+
+  // Build 7 calendar-day slots ending today (local timezone)
+  const todayMidnight = new Date(nowMs);
+  todayMidnight.setHours(0, 0, 0, 0);
+  const daily7d = [];
+  const dailyMap = new Map();
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const dayMs = todayMidnight.getTime() - offset * 24 * 3600 * 1000;
+    const key = formatLocalDayKey(dayMs);
+    const entry = {
+      date: key,
+      label: key.slice(5), // MM-DD
+      turns: 0,
+      uncachedIn: 0,
+      cacheRead: 0,
+      output: 0,
+      totalTokens: 0,
+      byFamily: { Gemini: 0, Claude: 0, GPT: 0, Other: 0 },
+    };
+    daily7d.push(entry);
+    dailyMap.set(key, entry);
+  }
+
+  const agg5h = {
+    sessionIds: new Set(),
+    turns: 0,
+    toolCalls: 0,
+    uncachedIn: 0,
+    cacheRead: 0,
+    output: 0,
+    earliestTurnMs: null,
+    models: new Map(),
+  };
+
+  const agg7d = {
+    sessionIds: new Set(),
+    turns: 0,
+    toolCalls: 0,
+    uncachedIn: 0,
+    cacheRead: 0,
+    output: 0,
+    models: new Map(),
+  };
+
+  function recordModel(map, modelName, sessionId, turnMs, inTok, cacheTok, outTok, toolCount) {
+    const key = modelName || "unknown";
+    let rec = map.get(key);
+    if (!rec) {
+      rec = {
+        model: key,
+        family: classifyModelFamily(key),
+        sessionIds: new Set(),
+        turns: 0,
+        toolCalls: 0,
+        uncachedIn: 0,
+        cacheRead: 0,
+        output: 0,
+        earliestTurnMs: null,
+        latestTurnMs: null,
+      };
+      map.set(key, rec);
+    }
+    rec.sessionIds.add(sessionId);
+    rec.turns += 1;
+    rec.toolCalls += toolCount;
+    rec.uncachedIn += inTok;
+    rec.cacheRead += cacheTok;
+    rec.output += outTok;
+    if (rec.earliestTurnMs === null || turnMs < rec.earliestTurnMs) rec.earliestTurnMs = turnMs;
+    if (rec.latestTurnMs === null || turnMs > rec.latestTurnMs) rec.latestTurnMs = turnMs;
+  }
+
+  for (const session of sessions) {
+    const turns = Array.isArray(session.turns) ? session.turns : [];
+    for (const t of turns) {
+      const parsedMs = parseTimeMs(t.time);
+      const rawMs = parsedMs !== null ? parsedMs : session.updatedAtMs;
+      const turnMs = Math.min(nowMs, rawMs);
+      if (turnMs < start7dMs) continue;
+
+      const modelName = t.model || session.model || "unknown";
+      const family = classifyModelFamily(modelName);
+      const inTok = t.uncachedIn || 0;
+      const cacheTok = t.cacheRead || 0;
+      const outTok = t.out || 0;
+      const totalTok = inTok + cacheTok + outTok;
+      const toolCount = t.toolCount || 0;
+
+      // 7-day aggregation
+      agg7d.sessionIds.add(session.id);
+      agg7d.turns += 1;
+      agg7d.toolCalls += toolCount;
+      agg7d.uncachedIn += inTok;
+      agg7d.cacheRead += cacheTok;
+      agg7d.output += outTok;
+      recordModel(agg7d.models, modelName, session.id, turnMs, inTok, cacheTok, outTok, toolCount);
+
+      const dayEntry = dailyMap.get(formatLocalDayKey(turnMs));
+      if (dayEntry) {
+        dayEntry.turns += 1;
+        dayEntry.uncachedIn += inTok;
+        dayEntry.cacheRead += cacheTok;
+        dayEntry.output += outTok;
+        dayEntry.totalTokens += totalTok;
+        dayEntry.byFamily[family] = (dayEntry.byFamily[family] || 0) + totalTok;
+      }
+
+      // 5-hour rolling window aggregation
+      if (turnMs >= start5hMs) {
+        agg5h.sessionIds.add(session.id);
+        agg5h.turns += 1;
+        agg5h.toolCalls += toolCount;
+        agg5h.uncachedIn += inTok;
+        agg5h.cacheRead += cacheTok;
+        agg5h.output += outTok;
+        if (agg5h.earliestTurnMs === null || turnMs < agg5h.earliestTurnMs) {
+          agg5h.earliestTurnMs = turnMs;
+        }
+        recordModel(agg5h.models, modelName, session.id, turnMs, inTok, cacheTok, outTok, toolCount);
+
+        const bIdx = Math.min(
+          BUCKET_COUNT - 1,
+          Math.max(0, Math.floor((turnMs - start5hMs) / BUCKET_MS)),
+        );
+        const bucket = timeline5h[bIdx];
+        bucket.turns += 1;
+        bucket.uncachedIn += inTok;
+        bucket.cacheRead += cacheTok;
+        bucket.output += outTok;
+        bucket.totalTokens += totalTok;
+      }
+    }
+  }
+
+  function finalizeModels(map, grandTotalTokens, includeRollOff) {
+    return [...map.values()]
+      .map((rec) => {
+        const inputAll = rec.uncachedIn + rec.cacheRead;
+        const totalTokens = inputAll + rec.output;
+        const nextRollOffMs =
+          includeRollOff && rec.earliestTurnMs !== null ? rec.earliestTurnMs + WINDOW_5H_MS : null;
+        return {
+          model: rec.model,
+          family: rec.family,
+          sessionsCount: rec.sessionIds.size,
+          turns: rec.turns,
+          toolCalls: rec.toolCalls,
+          uncachedIn: rec.uncachedIn,
+          cacheRead: rec.cacheRead,
+          output: rec.output,
+          totalTokens,
+          sharePct: grandTotalTokens > 0 ? round1((totalTokens / grandTotalTokens) * 100) : 0,
+          cacheHitRate: inputAll > 0 ? round1((rec.cacheRead / inputAll) * 100) : 0,
+          lastUsedAt: rec.latestTurnMs ? new Date(rec.latestTurnMs).toISOString() : null,
+          ...(includeRollOff
+            ? {
+                earliestTurnAt: rec.earliestTurnMs ? new Date(rec.earliestTurnMs).toISOString() : null,
+                nextRollOffAt: nextRollOffMs ? new Date(nextRollOffMs).toISOString() : null,
+                nextRollOffInSec:
+                  nextRollOffMs !== null ? Math.max(0, Math.round((nextRollOffMs - nowMs) / 1000)) : 0,
+              }
+            : {}),
+        };
+      })
+      .sort((a, b) => b.totalTokens - a.totalTokens);
+  }
+
+  const inAll5h = agg5h.uncachedIn + agg5h.cacheRead;
+  const total5h = inAll5h + agg5h.output;
+  const nextRollOff5hMs = agg5h.earliestTurnMs !== null ? agg5h.earliestTurnMs + WINDOW_5H_MS : null;
+  const firstActiveBucket = timeline5h.find((b) => b.totalTokens > 0) || null;
+
+  const inAll7d = agg7d.uncachedIn + agg7d.cacheRead;
+  const total7d = inAll7d + agg7d.output;
+
+  return {
+    window5h: {
+      windowHours: 5,
+      cutoffAt: new Date(start5hMs).toISOString(),
+      sessionsCount: agg5h.sessionIds.size,
+      turns: agg5h.turns,
+      toolCalls: agg5h.toolCalls,
+      uncachedIn: agg5h.uncachedIn,
+      cacheRead: agg5h.cacheRead,
+      output: agg5h.output,
+      totalTokens: total5h,
+      weightedCacheHitRate: inAll5h > 0 ? round1((agg5h.cacheRead / inAll5h) * 100) : 0,
+      earliestTurnAt: agg5h.earliestTurnMs ? new Date(agg5h.earliestTurnMs).toISOString() : null,
+      nextRollOffAt: nextRollOff5hMs ? new Date(nextRollOff5hMs).toISOString() : null,
+      nextRollOffInSec:
+        nextRollOff5hMs !== null ? Math.max(0, Math.round((nextRollOff5hMs - nowMs) / 1000)) : 0,
+      nextRollOffBucketTokens: firstActiveBucket ? firstActiveBucket.totalTokens : 0,
+      timeline: timeline5h,
+      models: finalizeModels(agg5h.models, total5h, true),
+    },
+    window7d: {
+      windowDays: 7,
+      cutoffAt: new Date(start7dMs).toISOString(),
+      sessionsCount: agg7d.sessionIds.size,
+      turns: agg7d.turns,
+      toolCalls: agg7d.toolCalls,
+      uncachedIn: agg7d.uncachedIn,
+      cacheRead: agg7d.cacheRead,
+      output: agg7d.output,
+      totalTokens: total7d,
+      weightedCacheHitRate: inAll7d > 0 ? round1((agg7d.cacheRead / inAll7d) * 100) : 0,
+      daily: daily7d,
+      models: finalizeModels(agg7d.models, total7d, false),
+    },
+  };
+}
+
 function round1(n) {
   return Math.round(n * 10) / 10;
 }
@@ -373,28 +624,48 @@ export async function buildDashboardSnapshot(options = {}) {
     if (exact) selectedCandidates.unshift(exact);
   }
 
-  const parsedSessions = [];
+  // Always scan recent 7-day sessions for accurate 5h rolling window & 7d per-model usage
+  const cutoff7dMs = nowMs - 7 * 24 * 3600 * 1000;
+  const window7dCandidates = candidates.filter((c) => c.mtimeMs >= cutoff7dMs).slice(0, 160);
+
+  const uniqueCandidatesMap = new Map();
+  for (const c of selectedCandidates) uniqueCandidatesMap.set(c.filePath, c);
+  for (const c of window7dCandidates) {
+    if (!uniqueCandidatesMap.has(c.filePath)) uniqueCandidatesMap.set(c.filePath, c);
+  }
+  const uniqueCandidates = [...uniqueCandidatesMap.values()];
+
+  const parsedByPath = new Map();
   const batchSize = 8;
-  for (let i = 0; i < selectedCandidates.length; i += batchSize) {
-    const slice = selectedCandidates.slice(i, i + batchSize);
+  for (let i = 0; i < uniqueCandidates.length; i += batchSize) {
+    const slice = uniqueCandidates.slice(i, i + batchSize);
     const batchResults = await Promise.all(
       slice.map(async (c) => {
         try {
           const raw = await fs.readFile(c.filePath, "utf8");
           const steps = parseTranscriptSteps(raw);
           const analyzed = analyzeSessionSteps(steps, c);
-          return analyzed.llmTurns > 0 ? analyzed : null;
+          return analyzed.llmTurns > 0 ? { filePath: c.filePath, analyzed } : null;
         } catch {
           return null;
         }
       }),
     );
-    for (const s of batchResults) {
-      if (s) parsedSessions.push(s);
+    for (const item of batchResults) {
+      if (item) parsedByPath.set(item.filePath, item.analyzed);
     }
   }
 
-  parsedSessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  const parsedSessions = selectedCandidates
+    .map((c) => parsedByPath.get(c.filePath))
+    .filter(Boolean)
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+  const parsed7dSessions = window7dCandidates
+    .map((c) => parsedByPath.get(c.filePath))
+    .filter(Boolean);
+
+  const usageWindows = buildUsageWindows(parsed7dSessions, nowMs);
 
   const activeSession =
     (requestedSessionId && parsedSessions.find((s) => s.id === requestedSessionId)) ||
@@ -456,6 +727,7 @@ export async function buildDashboardSnapshot(options = {}) {
     generatedAt: new Date().toISOString(),
     range,
     summary,
+    usageWindows,
     activeSession,
     sessions: sessionsList,
   };

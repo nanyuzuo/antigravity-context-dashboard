@@ -8,10 +8,12 @@ const sessionLogDir = path.join(fixtureRoot, "brain", "smoke-session-001", ".sys
 await fs.mkdir(sessionLogDir, { recursive: true });
 
 const now = Date.now();
+const HOUR = 3600 * 1000;
+const DAY = 24 * HOUR;
 const fixtureLines = [
-  { type: "USER_INPUT", content: "<USER_REQUEST>Smoke test session</USER_REQUEST>", created_at: new Date(now - 10_000).toISOString() },
-  { type: "PLANNER_RESPONSE", model: "gemini-3-pro", input_tokens: 12000, cache_read_tokens: 0, output_tokens: 450, tool_calls: [{ name: "read_file" }], created_at: new Date(now - 8_000).toISOString() },
-  { type: "GENERIC", created_at: new Date(now - 7_200).toISOString() },
+  { type: "USER_INPUT", content: "<USER_REQUEST>Smoke test session</USER_REQUEST>", created_at: new Date(now - 2 * HOUR - 10_000).toISOString() },
+  { type: "PLANNER_RESPONSE", model: "gemini-3-pro", input_tokens: 12000, cache_read_tokens: 0, output_tokens: 450, tool_calls: [{ name: "read_file" }], created_at: new Date(now - 2 * HOUR).toISOString() },
+  { type: "GENERIC", created_at: new Date(now - 2 * HOUR + 800).toISOString() },
   { type: "PLANNER_RESPONSE", model: "gemini-3-pro", input_tokens: 1800, cache_read_tokens: 12450, output_tokens: 620, tool_calls: [], created_at: new Date(now - 5_000).toISOString() },
 ];
 await fs.writeFile(
@@ -20,11 +22,30 @@ await fs.writeFile(
   "utf8",
 );
 
+const session2LogDir = path.join(fixtureRoot, "brain", "smoke-session-002", ".system_generated", "logs");
+await fs.mkdir(session2LogDir, { recursive: true });
+const fixture2Lines = [
+  { type: "USER_INPUT", content: "<USER_REQUEST>Older 7d Claude session</USER_REQUEST>", created_at: new Date(now - 2 * DAY - 5_000).toISOString() },
+  { type: "PLANNER_RESPONSE", model: "claude-sonnet-4-5", input_tokens: 8000, cache_read_tokens: 20000, output_tokens: 900, tool_calls: [], created_at: new Date(now - 2 * DAY).toISOString() },
+  { type: "PLANNER_RESPONSE", model: "gpt-5", input_tokens: 5000, cache_read_tokens: 0, output_tokens: 300, tool_calls: [], created_at: new Date(now - 10 * DAY).toISOString() },
+];
+await fs.writeFile(
+  path.join(session2LogDir, "transcript.jsonl"),
+  fixture2Lines.map((l) => JSON.stringify(l)).join("\n") + "\n",
+  "utf8",
+);
+
 try {
   await new Promise((resolve, reject) => {
     const proc = spawn("node", ["dist/server.mjs"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fixtureRoot },
+      env: {
+        ...process.env,
+        HOME: fixtureRoot,
+        USERPROFILE: fixtureRoot,
+        GEMINI_HOME: "",
+        ANTIGRAVITY_APP_DATA_DIR: fixtureRoot,
+      },
     });
     const responses = [];
     let buf = "";
@@ -78,6 +99,19 @@ try {
       console.log(`htmlBytes=${htmlBytes} structuredContentBytes=${scBytes}`);
       console.log("24h summary:", JSON.stringify(sc24?.summary));
       console.log("active turns:", sc?.activeSession?.turns?.length, "sessions:", sc?.sessions?.length);
+      const w5 = sc?.usageWindows?.window5h;
+      const w7 = sc?.usageWindows?.window7d;
+      console.log(
+        "windows:",
+        JSON.stringify({
+          w5Total: w5?.totalTokens,
+          w5Turns: w5?.turns,
+          w5RollOffSec: w5?.nextRollOffInSec,
+          w5Models: w5?.models?.map((m) => m.model),
+          w7Total: w7?.totalTokens,
+          w7Models: w7?.models?.map((m) => `${m.model}:${m.family}:${m.totalTokens}`),
+        }),
+      );
 
       if (
         !init?.capabilities?.resources ||
@@ -88,7 +122,16 @@ try {
         htmlBytes > 10 * 1024 * 1024 ||
         scBytes > 1024 * 1024 ||
         sc?.activeSession?.id !== "smoke-session-001" ||
-        sc?.activeSession?.turns?.length !== 2
+        sc?.activeSession?.turns?.length !== 2 ||
+        !w5 ||
+        !w7 ||
+        w5.turns !== 2 ||
+        w5.timeline?.length !== 20 ||
+        w5.nextRollOffInSec < 10_000 ||
+        w7.daily?.length !== 7 ||
+        !w7.models?.some((m) => m.model === "gemini-3-pro" && m.family === "Gemini") ||
+        !w7.models?.some((m) => m.model === "claude-sonnet-4-5" && m.family === "Claude") ||
+        w7.models?.some((m) => m.model === "gpt-5")
       ) {
         return reject(new Error("Smoke test assertions failed!"));
       }

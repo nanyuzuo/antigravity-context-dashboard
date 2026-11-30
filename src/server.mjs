@@ -7,7 +7,7 @@ import { buildDashboardSnapshot } from "./transcript-analyzer.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://context-dashboard/app.html";
 const APP_MIME = "text/html;profile=mcp-app";
-const SERVER_INFO = { name: "context-dashboard", version: "1.0.0" };
+const SERVER_INFO = { name: "context-dashboard", version: "1.1.0" };
 
 function resolveHtmlPath() {
   if (process.env.CONTEXT_DASHBOARD_HTML?.trim()) {
@@ -36,13 +36,24 @@ function buildTextSummary(snapshot) {
   if (!s) {
     return "暂无可读取的本地 Antigravity 会话日志。";
   }
-  return [
+  const w5 = snapshot.usageWindows?.window5h;
+  const w7 = snapshot.usageWindows?.window7d;
+  const top7dModel = w7?.models?.[0];
+  const lines = [
     `当前最新会话：${s.title} (${s.model})`,
     `- 当前上下文：${formatCompactTokens(s.latestCtx)}（峰值 ${formatCompactTokens(s.peakCtx)}，平均 ${formatCompactTokens(s.avgCtx)}）`,
     `- Token 消耗：新输入 ${formatCompactTokens(s.totalUncachedIn)} / 缓存读取 ${formatCompactTokens(s.totalCacheRead)} / 输出 ${formatCompactTokens(s.totalOutput)}`,
     `- Prompt 缓存命中率：${s.weightedCacheHitRate}%（未命中 ${s.cacheMissCount} 次，压缩 ${s.compactionCount} 次）`,
     `- 耗时统计：总活跃 ${formatDuration(s.activeTimeSec)}（LLM ${formatDuration(s.llmTimeSec)} / 工具 ${formatDuration(s.toolTimeSec + s.streamWaitSec)}，吞吐 ${s.effectiveTps} tok/s）`,
-  ].join("\n");
+  ];
+  if (w5 && w7) {
+    const rollStr = w5.nextRollOffInSec > 0 ? `，最早记录约 ${formatDuration(w5.nextRollOffInSec)} 后滑出` : "";
+    const topStr = top7dModel ? `（主力模型 ${top7dModel.model} ${top7dModel.sharePct}%）` : "";
+    lines.push(
+      `- 周期用量：5h 窗口 ${formatCompactTokens(w5.totalTokens)}（${w5.turns} 轮${rollStr}）｜ 7 天累计 ${formatCompactTokens(w7.totalTokens)}${topStr}`,
+    );
+  }
+  return lines.join("\n");
 }
 
 const TOOLS = [
