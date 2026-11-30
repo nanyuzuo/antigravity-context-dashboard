@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dashboard": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.mjs"
+      ]
+    }
+  }
+}
